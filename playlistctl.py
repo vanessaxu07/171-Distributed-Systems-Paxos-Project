@@ -18,8 +18,9 @@ SCRIPT = Path(__file__).resolve().with_name("paxos.py")
 
 def call(config: dict, student: int, command: str, **fields) -> dict:
     request = {"type": "CONTROL", "token": config["token"], "command": command, **fields}
-    delay = config["delay_max"] if command in USER_COMMANDS else 0
+    delay = 0
     if command in USER_COMMANDS:
+        delay = config["delay_max"]
         time.sleep(random.uniform(config["delay_min"], delay))
     with socket.create_connection(("127.0.0.1", config["base_port"] + student - 1), 2) as connection:
         connection.settimeout(2 + delay)
@@ -141,23 +142,25 @@ def clean() -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Send socket commands and manage the local five-student cluster.")
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("start", "killall", "clean"):
+    cluster_commands = {"start": start, "killall": stop, "clean": clean}
+    song_commands = ("add", "delete")
+    for command in cluster_commands:
         commands.add_parser(command)
-    for command in ("add", "delete", "pause", "resume"):
+    for command in (*song_commands, "pause", "resume"):
         subparser = commands.add_parser(command)
         subparser.add_argument("student", type=int, choices=NODES)
-        if command in ("add", "delete"):
+        if command in song_commands:
             subparser.add_argument("song", type=int)
     args = parser.parse_args()
     try:
-        if args.command in ("start", "killall", "clean"):
+        if args.command in cluster_commands:
             RUNTIME.mkdir(mode=0o700, exist_ok=True)
             with (RUNTIME / "cluster.lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
-                {"start": start, "killall": stop, "clean": clean}[args.command]()
+                cluster_commands[args.command]()
             return 0
         config = read_config()
-        if args.command in ("add", "delete"):
+        if args.command in song_commands:
             response = call(config, args.student, "propose_song", op=args.command.upper(), song=args.song)
         else:
             response = call(config, args.student, args.command)

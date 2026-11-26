@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import dataclass, field
 from datetime import datetime
 import fcntl
 import json
@@ -15,6 +16,20 @@ VOTE_TIMEOUT = 21.0
 USER_COMMANDS = {"propose_song", "pause", "resume"}
 SYNC_BATCH = 100
 RUNTIME = Path(".paxos")
+PAXOS_MESSAGES = {
+    "PREPARE", "PROMISE", "VOTE_REQUEST", "VOTE_REPLY", "ACCEPT", "ACCEPTED", "DECIDE",
+}
+
+
+@dataclass
+class Attempt:
+    slot: int
+    ballot: int
+    epoch: int
+    expected_reply: str = ""
+    op: list | None = None
+    replies: dict = field(default_factory=dict)
+
 
 def atomic_write(path: Path, contents: str) -> None:
     temporary = path.with_suffix(path.suffix + ".tmp")
@@ -24,6 +39,11 @@ def atomic_write(path: Path, contents: str) -> None:
 
 def encode(message: dict) -> bytes:
     return (json.dumps(message, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def format_operation(op) -> str:
+    action, song = op
+    return f"{action.lower()} {song}"
 
 
 def preference(student: int, song: int) -> str | None:
@@ -72,9 +92,28 @@ class Student:
         return len(self.decisions)
 
     def record(self, direction: str, endpoint, message: dict) -> None:
+        kind = message.get("type")
+        if kind in PAXOS_MESSAGES and direction in ("SEND", "RECV") and endpoint != self.id:
+            label = "VOTE REQUEST" if kind == "VOTE_REQUEST" else kind
+            arrow = "-->" if direction == "SEND" else "<--"
+            fields = f"ballot_num={message['ballot']}   log_index={message['slot']}"
+            if kind == "PROMISE":
+                accepted = message["accepted"]
+                accept_num = accepted["ballot"] if accepted else None
+                accept_op = format_operation(accepted["op"]) if accepted else None
+                fields += f"   accept_num={accept_num}   accept_op={accept_op}"
+            if "op" in message:
+                fields += f"   O={format_operation(message['op'])}"
+            if kind == "VOTE_REPLY":
+                vote = "YES" if message["yes"] else "NO"
+                fields += f"       vote={vote}"
+            print(f"{self.id} {arrow} {endpoint}: {label:<15}{fields}",
+                  file=self.message_log, flush=True)
+            return
+
         timestamp = datetime.now().astimezone().isoformat(timespec="milliseconds")
         print(timestamp, direction, endpoint, json.dumps(message, sort_keys=True),
-              file=self.message_log, flush=True)
+              file=sys.stderr, flush=True)
 
     def save(self) -> None:
         state = {
@@ -219,9 +258,8 @@ class Student:
             op = message["op"]
             if not self.valid(op):
                 return
-            if self.accepted and self.accepted["ballot"] == ballot:
-                if self.accepted["op"] != op:
-                    raise RuntimeError(f"conflicting accepts at slot {index}, ballot {ballot}")
+            if self.accepted and self.accepted["ballot"] == ballot and self.accepted["op"] != op:
+                raise RuntimeError(f"conflicting accepts at slot {index}, ballot {ballot}")
             self.promised = ballot
             self.accepted = {"ballot": ballot, "op": op}
             self.save()
@@ -232,32 +270,26 @@ class Student:
 
     def receive_reply(self, message):
         attempt = self.attempt
-        if attempt is None or not self.current(attempt):
+        if attempt is None or not self.attempt_is_active(attempt):
             return
-        if message["slot"] != attempt["slot"] or message["ballot"] != attempt["ballot"]:
+        if message["slot"] != attempt.slot or message["ballot"] != attempt.ballot:
             return
-        if message["type"] != attempt["expected_reply"]:
+        if message["type"] != attempt.expected_reply:
             return
-        if message["type"] != "PROMISE" and message["op"] != attempt["op"]:
+        if message["type"] != "PROMISE" and message["op"] != attempt.op:
             return
-        # Using the sender as the key means a student only counts once.
-        attempt["replies"][message["from"]] = message
+        attempt.replies[message["from"]] = message
 
-    def current(self, attempt):
-        return self.slot == attempt["slot"] and not self.paused and self.epoch == attempt["epoch"]
+    def attempt_is_active(self, attempt):
+        return self.slot == attempt.slot and not self.paused and self.epoch == attempt.epoch
 
     async def wait_for_replies(self, attempt, quorum, timeout):
         deadline = monotonic() + timeout
-        replies = attempt["replies"]
-        while self.current(attempt):
-            if attempt["expected_reply"] == "VOTE_REPLY":
-                yes = 0
-                no = 0
-                for reply in replies.values():
-                    if reply["yes"]:
-                        yes += 1
-                    else:
-                        no += 1
+        replies = attempt.replies
+        while self.attempt_is_active(attempt):
+            if attempt.expected_reply == "VOTE_REPLY":
+                yes = sum(1 for reply in replies.values() if reply["yes"])
+                no = len(replies) - yes
                 if yes >= quorum:
                     return "yes"
                 if no >= quorum:
@@ -269,31 +301,34 @@ class Student:
             await asyncio.sleep(0.05)
         return "interrupted"
 
+    def start_phase(self, attempt, request, reply, op=None):
+        attempt.expected_reply = reply
+        attempt.op = op
+        attempt.replies.clear()
+        fields = {"slot": attempt.slot, "ballot": attempt.ballot}
+        if op is not None:
+            fields["op"] = op
+        self.broadcast(request, **fields)
+
     async def run_attempt(self, index, ballot, requested):
-        attempt = {
-            "slot": index, "ballot": ballot, "epoch": self.epoch,
-            "expected_reply": "PROMISE", "op": None, "replies": {},
-        }
+        attempt = Attempt(index, ballot, self.epoch)
         self.attempt = attempt
-        self.broadcast("PREPARE", slot=index, ballot=ballot)
+        self.start_phase(attempt, "PREPARE", "PROMISE")
         result = await self.wait_for_replies(attempt, PREPARE_QUORUM, self.round_trip)
         if result != "quorum":
             return "retry"
-        previous = None
-        for promise in attempt["replies"].values():
+        highest_accepted = None
+        for promise in attempt.replies.values():
             entry = promise["accepted"]
-            if entry and (previous is None or entry["ballot"] > previous["ballot"]):
-                previous = entry
-        if previous:
-            op = previous["op"]
+            if entry and (highest_accepted is None or entry["ballot"] > highest_accepted["ballot"]):
+                highest_accepted = entry
+        if highest_accepted:
+            op = highest_accepted["op"]
         elif requested is None:
             return "nothing to recover"
         else:
             op = requested
-            attempt["op"] = op
-            attempt["expected_reply"] = "VOTE_REPLY"
-            attempt["replies"].clear()
-            self.broadcast("VOTE_REQUEST", slot=index, ballot=ballot, op=op)
+            self.start_phase(attempt, "VOTE_REQUEST", "VOTE_REPLY", op)
             result = await self.wait_for_replies(attempt, VOTE_QUORUM, VOTE_TIMEOUT)
             if result == "no":
                 return "vote rejected"
@@ -301,10 +336,7 @@ class Student:
                 return "vote timed out"
             if result == "interrupted":
                 return "retry"
-        attempt["op"] = op
-        attempt["expected_reply"] = "ACCEPTED"
-        attempt["replies"].clear()
-        self.broadcast("ACCEPT", slot=index, ballot=ballot, op=op)
+        self.start_phase(attempt, "ACCEPT", "ACCEPTED", op)
         result = await self.wait_for_replies(attempt, ACCEPT_QUORUM, self.round_trip)
         if result != "quorum":
             return "retry"

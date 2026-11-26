@@ -12,13 +12,14 @@ make killall
 make clean
 ```
 
-Each `add` or `delete` command reports whether the student started a proposal. Wait for the operation to appear in `changes_k.log` before issuing a command that depends on it. A successful isolated proposal can take tens of seconds to reach all five students. Vote rejection and the 21-second vote timeout appear as `EVENT` records in the proposer's message log. Pause and resume take effect when the target receives the command, and pause suspends peer traffic while the process retains its state.
+Each `add` or `delete` command reports whether the student started a proposal. Wait for the operation to appear in `changes_k.log` before issuing a command that depends on it. A successful isolated proposal can take tens of seconds to reach all five students. Vote rejection and the 21-second vote timeout appear as `EVENT` records in the proposer's diagnostic output. Pause and resume take effect when the target receives the command, and pause suspends peer traffic while the process retains its state.
 
 | Per-student file | Contents |
 | --- | --- |
 | `playlist_k.txt` | Current songs in ascending order |
 | `changes_k.log` | Committed changes in ascending slot order, as `index OP song` |
-| `messages_k.log` | Timestamped sends, receives, delivery failures, and proposal outcomes |
+| `messages_k.log` | Paxos messages exchanged with other students, one per line with `-->` for sends and `<--` for receives |
+| `.paxos/student_k.out` | Diagnostics, including local messages, synchronization, control traffic, delivery failures, and proposal outcomes |
 
 `make killall` stops all five processes, including paused students. `make start` restores saved promises, acceptances, and decisions and starts any missing processes. Run `make clean` after `make killall` to remove the output files and saved state for a fresh demo. Set `PAXOS_BASE_PORT` before starting a stopped cluster to use a different range of five ports. For quicker local testing, set `PAXOS_DELAY_MIN` and `PAXOS_DELAY_MAX` in seconds before starting a stopped cluster.
 
