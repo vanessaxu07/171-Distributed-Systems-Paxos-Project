@@ -13,7 +13,6 @@ PREPARE_QUORUM = 2
 VOTE_QUORUM = 3
 ACCEPT_QUORUM = 4
 VOTE_TIMEOUT = 21.0
-USER_COMMANDS = {"propose_song", "pause", "resume"}
 SYNC_BATCH = 100
 RUNTIME = Path(".paxos")
 PAXOS_MESSAGES = {
@@ -93,7 +92,7 @@ class Student:
 
     def record(self, direction: str, endpoint, message: dict) -> None:
         kind = message.get("type")
-        if kind in PAXOS_MESSAGES and direction in ("SEND", "RECV") and endpoint != self.id:
+        if kind in PAXOS_MESSAGES and direction in ("SEND", "RECV"):
             label = "VOTE REQUEST" if kind == "VOTE_REQUEST" else kind
             arrow = "-->" if direction == "SEND" else "<--"
             fields = f"ballot_num={message['ballot']}   log_index={message['slot']}"
@@ -423,8 +422,6 @@ class Student:
             if message["type"] == "CONTROL":
                 self.record("RECV", "control", message)
                 response = self.control(message)
-                if message["command"] in USER_COMMANDS:
-                    await asyncio.sleep(random.uniform(self.delay_min, self.delay_max))
                 writer.write(encode(response))
                 await writer.drain()
                 self.record("SEND", "control", response)

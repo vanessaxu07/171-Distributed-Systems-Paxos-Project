@@ -4,13 +4,12 @@ import json
 import math
 import os
 from pathlib import Path
-import random
 import secrets
 import socket
 import subprocess
 import sys
 import time
-from paxos import NODES, RUNTIME, USER_COMMANDS, atomic_write, encode
+from paxos import NODES, RUNTIME, atomic_write, encode
 
 CONFIG = RUNTIME / "cluster.json"
 SCRIPT = Path(__file__).resolve().with_name("paxos.py")
@@ -18,12 +17,7 @@ SCRIPT = Path(__file__).resolve().with_name("paxos.py")
 
 def call(config: dict, student: int, command: str, **fields) -> dict:
     request = {"type": "CONTROL", "token": config["token"], "command": command, **fields}
-    delay = 0
-    if command in USER_COMMANDS:
-        delay = config["delay_max"]
-        time.sleep(random.uniform(config["delay_min"], delay))
     with socket.create_connection(("127.0.0.1", config["base_port"] + student - 1), 2) as connection:
-        connection.settimeout(2 + delay)
         connection.sendall(encode(request))
         with connection.makefile("rb") as reader:
             raw = reader.readline()
@@ -43,8 +37,8 @@ def running(student: int) -> bool:
 
 def new_config() -> dict:
     base = int(os.environ.get("PAXOS_BASE_PORT", "17100"))
-    low = float(os.environ.get("PAXOS_DELAY_MIN", "3"))
-    high = float(os.environ.get("PAXOS_DELAY_MAX", "6"))
+    low = float(os.environ.get("PAXOS_DELAY_MIN", "2"))
+    high = float(os.environ.get("PAXOS_DELAY_MAX", "3"))
     if not 1024 <= base <= 65531:
         raise ValueError("base port must be between 1024 and 65531")
     if not math.isfinite(high) or not 0 <= low <= high:
