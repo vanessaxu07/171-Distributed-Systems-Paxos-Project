@@ -57,7 +57,7 @@ def preference(student: int, song: int) -> str | None:
 class Student:
     def __init__(self, student: int, config: dict, message_log):
         self.id = student # which student this is from 1-5
-        self.config = config # contiguous list of committed operations
+        self.config = config # cluster configuration: ports, delays, token
         self.message_log = message_log
         self.state_path = RUNTIME / f"state_{student}.json"
         self.decisions = [] # ordered list of applied decisions
