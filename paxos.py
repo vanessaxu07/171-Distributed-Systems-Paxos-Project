@@ -29,22 +29,23 @@ class Attempt:
     op: list | None = None
     replies: dict = field(default_factory=dict)
 
-
+# safely writes info to a file (writes to temp file first)
 def atomic_write(path: Path, contents: str) -> None:
     temporary = path.with_suffix(path.suffix + ".tmp")
     temporary.write_text(contents, encoding="utf-8")
     temporary.replace(path)
 
-# adds a newline to the JSON msg
+# converts a Python dictionary into bytes that can be sent over a TCP socket
 def encode(message: dict) -> bytes:
     return (json.dumps(message, separators=(",", ":")) + "\n").encode("utf-8")
 
-
+# formats an operation for the message log
 def format_operation(op) -> str:
     action, song = op
     return f"{action.lower()} {song}"
 
-
+# determine whether a student likes, dislikes, or is indifferent to a song
+# used by receive() and propose_song()
 def preference(student: int, song: int) -> str | None:
     digit = str(song)[student - 1]
     if digit in "12":
@@ -77,6 +78,7 @@ class Student:
         self.round_trip = 2 * self.delay_max + max(0.3, self.delay_max / 2)
         self.recovery_delay = max(self.round_trip + 0.5, 3 * self.delay_max + 1)
         self.recover_at = float("inf") # time at which recovery can begin
+        # if student has run before, it saves its saved state and reconstructs playlist
         if self.state_path.exists():
             saved = json.loads(self.state_path.read_text(encoding="utf-8"))
             self.promised = saved["promised"]
@@ -91,6 +93,7 @@ class Student:
     def slot(self) -> int:
         return len(self.decisions)
 
+    # records send and receive msgs
     def record(self, direction: str, endpoint, message: dict) -> None:
         kind = message.get("type")
         if kind in PAXOS_MESSAGES and direction in ("SEND", "RECV"):
@@ -115,6 +118,7 @@ class Student:
         print(timestamp, direction, endpoint, json.dumps(message, sort_keys=True),
               file=sys.stderr, flush=True)
 
+    # persists important Paxos state to disk
     def save(self) -> None:
         state = {
             "decisions": self.decisions,
@@ -123,9 +127,9 @@ class Student:
         }
         atomic_write(self.state_path, json.dumps(state) + "\n")
 
-    # only writes change log using enumerate(self.decisions), so only applied decisions appear in the file
+    # generates output files
     def write_outputs(self):
-        playlist = [f"{song}\n" for song in sorted(self.playlist)]
+        playlist = [f"{song}\n" for song in sorted(self.playlist, reverse=False)]
         atomic_write(Path(f"playlist_{self.id}.txt"), "".join(playlist))
         changes = []
         for index, decision in enumerate(self.decisions):
@@ -133,12 +137,14 @@ class Student:
             changes.append(f"{index} {action} {song}\n")
         atomic_write(Path(f"changes_{self.id}.log"), "".join(changes))
 
+    # checks whether operation is legal given the current playlist
     def valid(self, op):
         action, song = op
         if action == "ADD":
             return song not in self.playlist
         return action == "DELETE" and song in self.playlist
 
+    # modifies playlist
     def apply(self, op):
         action, song = op
         if not self.valid(op):
@@ -148,6 +154,7 @@ class Student:
         else:
             self.playlist.remove(song)
 
+    # learns decisions, buffers out-of-order decisions, and applies them in the correct order
     def learn(self, start, entries):
         for index, decision in enumerate(entries, start):
             if index < self.slot:
@@ -172,25 +179,30 @@ class Student:
         self.save()
         self.write_outputs()
 
+    # sends msg to a specific student
     def send(self, recipient: int, kind: str, **fields) -> None:
         if self.paused:
             return
         message = {"type": kind, "from": self.id, **fields}
-        if recipient == self.id: # self-messages
+        if recipient == self.id: # self-messages no delay
             self.record("SEND", recipient, message)
             self.receive(message)
             return
+        # msgs to other students
         task = asyncio.create_task(self.deliver(recipient, message)) # network delay
         self.outgoing.add(task)
         task.add_done_callback(self.outgoing.discard)
 
+    # sends same msg to all 5 students including itself
     def broadcast(self, kind: str, **fields) -> None:
         for student in NODES:
             self.send(student, kind, **fields)
 
+    # wait for random network delay, open TCP conn, convert msg to bytes and send, wait for local writer buffer to drain, record outgoing msg, close conn
     async def deliver(self, recipient: int, message: dict) -> None:
         writer = None
         try:
+            # await lets other tasks execute during the delay
             await asyncio.sleep(random.uniform(self.delay_min, self.delay_max)) # network delay
             async with asyncio.timeout(2):
                 _, writer = await asyncio.open_connection( # after sleeping, opens TCP connection and sends msg. "await" allows other tasks to execute while this task is waiting
@@ -206,6 +218,7 @@ class Student:
                 writer.close()
 
     # state synchronization to ensure that temporarily disconnected nodes eventually have same playlist as everyone else
+    # asks all other students for any decisions this node is missing
     def sync(self) -> None:
         for student in NODES:
             if student != self.id:
@@ -217,6 +230,7 @@ class Student:
         if entries:
             self.send(student, "SYNC_REPLY", start=start, entries=entries)
 
+    # schedules a future time when the node can attempt to recover an accepted but undecided operation
     def schedule_recovery(self) -> None:
         stagger = max(0.2, 2 * self.delay_max)
         self.recover_at = monotonic() + self.recovery_delay + random.uniform(0, stagger)
@@ -236,7 +250,7 @@ class Student:
         index = message["slot"]
         ballot = message["ballot"]
 
-        # receiving DEICDE
+        # receiving DECIDE
         if kind == "DECIDE":
             self.learn(index, [{"ballot": ballot, "op": message["op"]}])
             return
@@ -248,6 +262,7 @@ class Student:
         if kind == "VOTE_REQUEST":
             op = message["op"]
             my_preference = preference(self.id, op[1])
+            # indifferent
             yes = my_preference is None or my_preference == op[0]
             self.send(sender, "VOTE_REPLY", slot=index, ballot=ballot, op=op, yes=yes)
         if index > self.slot:
@@ -294,15 +309,17 @@ class Student:
         # stores incoming replies in a dictionary: node id: message
         attempt.replies[message["from"]] = message
 
+    # checks whether a particular Paxos attempt is still valid
     def attempt_is_active(self, attempt):
         return self.slot == attempt.slot and not self.paused and self.epoch == attempt.epoch
 
-    # checks whether quorum has been reached or a timeout occurred
+    # waits until enough replies arrived, quorum has been reached, or a timeout occurred
     async def wait_for_replies(self, attempt, quorum, timeout):
         deadline = monotonic() + timeout
         replies = attempt.replies
         while self.attempt_is_active(attempt):
             if attempt.expected_reply == "VOTE_REPLY":
+                # preference voting
                 yes = sum(1 for reply in replies.values() if reply["yes"])
                 no = len(replies) - yes
                 if yes >= quorum:
@@ -314,7 +331,7 @@ class Student:
                 return "quorum"
             if monotonic() >= deadline:
                 return "timeout"
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.05) # waits 0.05 sec before checking again
         return "interrupted"
 
     # clears previous replies, sets expected reply type, broadcasts request
@@ -327,10 +344,12 @@ class Student:
             fields["op"] = op
         self.broadcast(request, **fields)
 
-    # what the proposer does
+    # what the proposer does (worker of run_proposal)
     async def run_attempt(self, index, ballot, requested):
+        # create an attempt
         attempt = Attempt(index, ballot, self.epoch)
         self.attempt = attempt
+        # prepare
         self.start_phase(attempt, "PREPARE", "PROMISE")
         # wait for 2 promise replies
         result = await self.wait_for_replies(attempt, PREPARE_QUORUM, self.round_trip)
@@ -344,8 +363,8 @@ class Student:
             # if any promise contains an accepted operation, choose operation with highest accepted ballot
             if entry and (highest_accepted is None or entry["ballot"] > highest_accepted["ballot"]):
                 highest_accepted = entry
-
-        if highest_accepted:
+        # choose the operation
+        if highest_accepted: # if prev accepted operation, skip preference voting
             op = highest_accepted["op"]
         elif requested is None:
             return "nothing to recover"
@@ -360,17 +379,20 @@ class Student:
                 return "vote timed out"
             if result == "interrupted":
                 return "retry"
+        # accept
         self.start_phase(attempt, "ACCEPT", "ACCEPTED", op) # broadcast accept
         result = await self.wait_for_replies(attempt, ACCEPT_QUORUM, self.round_trip) # wait for 4 accepted replies
         if result != "quorum": # if accept quorum fails, retry
             return "retry"
+        # decide
         self.broadcast("DECIDE", slot=index, ballot=ballot, op=op) # broadcast decide
         return "decided"
 
-    # schedules the async task
+    # schedules the async task, starts proposal
     def begin(self, requested):
         self.proposal = asyncio.create_task(self.run_proposal(self.slot, requested))
 
+    # manages an entire proposal, including ballot generation and retries. (manager of run_attempt)
     async def run_proposal(self, index, requested):
         result = "slot filled"
         try:
@@ -399,8 +421,9 @@ class Student:
             self.record("EVENT", "proposal", {"slot": index, "op": requested, "result": result})
         finally:
             self.attempt = None
-            self.proposal = None
+            self.proposal = None #  node is available to initiate another proposal now
 
+    # handles commands sent by the user through the other file
     def control(self, message: dict) -> dict:
         command = message["command"]
         if command == "propose_song":
@@ -446,6 +469,7 @@ class Student:
         self.begin(op)
         return {"ok": True, "message": f"student {self.id} started {action} {song} at slot {self.slot}"}
 
+    # handles incoming TCP connections
     async def handle_socket(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         epoch = self.epoch
         try:
@@ -470,7 +494,7 @@ class Student:
             writer.close()
 
     # runs continuously in the background and periodically request synchronization
-    # periodically checks wehtehr node has an accepted operation that hasn't been decided yet
+    # periodically checks whether node has an accepted operation that hasn't been decided yet
     async def maintenance(self) -> None:
         next_sync = monotonic() + random.uniform(0.1, 1)
         sync_interval = max(0.5, self.delay_max)
@@ -480,11 +504,13 @@ class Student:
                 if now >= next_sync:
                     self.sync()
                     next_sync = now + random.uniform(sync_interval, 1.3 * sync_interval)
+                # automatic recovery
                 if self.accepted and self.proposal is None and now >= self.recover_at:
                     self.schedule_recovery()
                     self.begin(None) # node starts a proposal without requesting a new song
             await asyncio.sleep(0.1)
 
+    # starts TCP server and keeps it running
     async def run(self) -> None:
         if self.accepted:
             self.schedule_recovery()

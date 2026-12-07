@@ -15,6 +15,7 @@ CONFIG = RUNTIME / "cluster.json"
 SCRIPT = Path(__file__).resolve().with_name("paxos.py")
 
 # opens a TCP connection, sends control command, receives a response
+# Sends a CONTROL command to a particular student through a TCP socket and waits for its response
 def call(config: dict, student: int, command: str, **fields) -> dict:
     request = {"type": "CONTROL", "token": config["token"], "command": command, **fields}
     with socket.create_connection(("127.0.0.1", config["base_port"] + student - 1), 2) as connection:
