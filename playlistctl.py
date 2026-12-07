@@ -14,7 +14,7 @@ from paxos import NODES, RUNTIME, atomic_write, encode
 CONFIG = RUNTIME / "cluster.json"
 SCRIPT = Path(__file__).resolve().with_name("paxos.py")
 
-
+# opens a TCP connection, sends control command, receives a response
 def call(config: dict, student: int, command: str, **fields) -> dict:
     request = {"type": "CONTROL", "token": config["token"], "command": command, **fields}
     with socket.create_connection(("127.0.0.1", config["base_port"] + student - 1), 2) as connection:
@@ -25,7 +25,7 @@ def call(config: dict, student: int, command: str, **fields) -> dict:
             raise ConnectionError(f"student {student} closed the control connection")
         return json.loads(raw)
 
-
+# checks whether a node process is already running using a file lock
 def running(student: int) -> bool:
     with (RUNTIME / f"node_{student}.lock").open("a") as lock:
         try:
@@ -34,7 +34,7 @@ def running(student: int) -> bool:
             return True
         return False
 
-
+# creates cluster's ports, network delay settings, token
 def new_config() -> dict:
     base = int(os.environ.get("PAXOS_BASE_PORT", "17100"))
     low = float(os.environ.get("PAXOS_DELAY_MIN", "2"))
@@ -48,7 +48,7 @@ def new_config() -> dict:
         "delay_min": low, "delay_max": high,
     }
 
-
+# launches 5 separate Python processes
 def start() -> None:
     active = {student for student in NODES if running(student)}
     if active:
@@ -62,6 +62,8 @@ def start() -> None:
             if student in active:
                 continue
             with (RUNTIME / f"student_{student}.out").open("ab") as output:
+                # creates a separate operating system process for each student
+                # e.g. python3 paxos.py 1/2/3/4/5
                 children[student] = subprocess.Popen(
                     [sys.executable, str(SCRIPT), str(student)],
                     stdin=subprocess.DEVNULL, stdout=output, stderr=output,
@@ -89,13 +91,13 @@ def start() -> None:
         raise
     print(f"Students 1–5 running on ports {config['base_port']}–{config['base_port'] + 4}")
 
-
+# loads existing cluster configuration
 def read_config() -> dict:
     if not CONFIG.exists():
         raise RuntimeError("cluster is stopped; run make start")
     return json.loads(CONFIG.read_text(encoding="utf-8"))
 
-
+# sends stop commands to running nodes
 def stop() -> None:
     active = [student for student in NODES if running(student)]
     if active:
@@ -116,7 +118,7 @@ def stop() -> None:
             time.sleep(0.05)
     print("All students stopped")
 
-
+# deletes logs, playlists, and saved state
 def clean() -> None:
     if any(running(student) for student in NODES):
         raise RuntimeError("run make killall before cleaning the cluster")
@@ -132,7 +134,7 @@ def clean() -> None:
     CONFIG.with_suffix(".json.tmp").unlink(missing_ok=True)
     print("Removed cluster logs, playlist outputs, and saved state")
 
-
+# parses terminal arguments and calls the correct function
 def main() -> int:
     parser = argparse.ArgumentParser(description="Send socket commands and manage the local five-student cluster.")
     commands = parser.add_subparsers(dest="command", required=True)

@@ -19,12 +19,12 @@ PAXOS_MESSAGES = {
     "PREPARE", "PROMISE", "VOTE_REQUEST", "VOTE_REPLY", "ACCEPT", "ACCEPTED", "DECIDE",
 }
 
-
+# one attempt to reach consensus using a particular ballot
 @dataclass
 class Attempt:
     slot: int
     ballot: int
-    epoch: int
+    epoch: int # helps invalidate old attempts when a node is paused
     expected_reply: str = ""
     op: list | None = None
     replies: dict = field(default_factory=dict)
@@ -35,7 +35,7 @@ def atomic_write(path: Path, contents: str) -> None:
     temporary.write_text(contents, encoding="utf-8")
     temporary.replace(path)
 
-
+# adds a newline to the JSON msg
 def encode(message: dict) -> bytes:
     return (json.dumps(message, separators=(",", ":")) + "\n").encode("utf-8")
 
@@ -56,27 +56,27 @@ def preference(student: int, song: int) -> str | None:
 
 class Student:
     def __init__(self, student: int, config: dict, message_log):
-        self.id = student
-        self.config = config
+        self.id = student # which student this is from 1-5
+        self.config = config # contiguous list of committed operations
         self.message_log = message_log
         self.state_path = RUNTIME / f"state_{student}.json"
-        self.decisions = []
-        self.playlist = set()
-        self.promised = 0
-        self.accepted = None
-        self.buffered = {}
-        self.highest_seen = {}
-        self.paused = False
-        self.epoch = 0
+        self.decisions = [] # ordered list of applied decisions
+        self.playlist = set() # set of songs currently in playlist
+        self.promised = 0 # highest ballot promised for current slot
+        self.accepted = None # previously accepted operation and its ballot
+        self.buffered = {} # learned decisions that cannot yet be applied
+        self.highest_seen = {} # highest ballot observed for each slot
+        self.paused = False # whether peer communication is disabled
+        self.epoch = 0 # generation number used to invalidate interrupted work
         self.stopping = asyncio.Event()
-        self.outgoing = set()
-        self.proposal = None
-        self.attempt = None
+        self.outgoing = set() # pending outgoing network tasks
+        self.proposal = None # currently running proposal task
+        self.attempt = None # current ballot attempt
         self.delay_min = config["delay_min"]
         self.delay_max = config["delay_max"]
         self.round_trip = 2 * self.delay_max + max(0.3, self.delay_max / 2)
         self.recovery_delay = max(self.round_trip + 0.5, 3 * self.delay_max + 1)
-        self.recover_at = float("inf")
+        self.recover_at = float("inf") # time at which recovery can begin
         if self.state_path.exists():
             saved = json.loads(self.state_path.read_text(encoding="utf-8"))
             self.promised = saved["promised"]
@@ -86,6 +86,7 @@ class Student:
                 self.apply(decision["op"])
         self.write_outputs()
 
+    # choosing the next slot
     @property
     def slot(self) -> int:
         return len(self.decisions)
@@ -122,6 +123,7 @@ class Student:
         }
         atomic_write(self.state_path, json.dumps(state) + "\n")
 
+    # only writes change log using enumerate(self.decisions), so only applied decisions appear in the file
     def write_outputs(self):
         playlist = [f"{song}\n" for song in sorted(self.playlist)]
         atomic_write(Path(f"playlist_{self.id}.txt"), "".join(playlist))
@@ -158,6 +160,7 @@ class Student:
                 self.buffered[index] = decision
         if self.slot not in self.buffered:
             return
+        # ensures change log never contains gaps
         while self.slot in self.buffered:
             decision = self.buffered.pop(self.slot)
             self.apply(decision["op"])
@@ -173,11 +176,11 @@ class Student:
         if self.paused:
             return
         message = {"type": kind, "from": self.id, **fields}
-        if recipient == self.id:
+        if recipient == self.id: # self-messages
             self.record("SEND", recipient, message)
             self.receive(message)
             return
-        task = asyncio.create_task(self.deliver(recipient, message))
+        task = asyncio.create_task(self.deliver(recipient, message)) # network delay
         self.outgoing.add(task)
         task.add_done_callback(self.outgoing.discard)
 
@@ -188,9 +191,9 @@ class Student:
     async def deliver(self, recipient: int, message: dict) -> None:
         writer = None
         try:
-            await asyncio.sleep(random.uniform(self.delay_min, self.delay_max))
+            await asyncio.sleep(random.uniform(self.delay_min, self.delay_max)) # network delay
             async with asyncio.timeout(2):
-                _, writer = await asyncio.open_connection(
+                _, writer = await asyncio.open_connection( # after sleeping, opens TCP connection and sends msg. "await" allows other tasks to execute while this task is waiting
                     "127.0.0.1", self.config["base_port"] + recipient - 1
                 )
                 writer.write(encode({**message, "token": self.config["token"]}))
@@ -202,11 +205,13 @@ class Student:
             if writer is not None:
                 writer.close()
 
+    # state synchronization to ensure that temporarily disconnected nodes eventually have same playlist as everyone else
     def sync(self) -> None:
         for student in NODES:
             if student != self.id:
-                self.send(student, "SYNC_REQUEST", start=self.slot)
+                self.send(student, "SYNC_REQUEST", start=self.slot) # sends sync request to every other node
 
+    # receiving nodes of SYNC_REQUEST executes: then the node receives the reply and calls learn() to apply the missing decisions
     def send_suffix(self, student: int, start: int) -> None:
         entries = self.decisions[start:start + SYNC_BATCH]
         if entries:
@@ -216,6 +221,7 @@ class Student:
         stagger = max(0.2, 2 * self.delay_max)
         self.recover_at = monotonic() + self.recovery_delay + random.uniform(0, stagger)
 
+    # what a node does when it receives a msg
     def receive(self, message: dict) -> None:
         sender = message["from"]
         self.record("RECV", sender, message)
@@ -229,6 +235,8 @@ class Student:
 
         index = message["slot"]
         ballot = message["ballot"]
+
+        # receiving DEICDE
         if kind == "DECIDE":
             self.learn(index, [{"ballot": ballot, "op": message["op"]}])
             return
@@ -246,6 +254,8 @@ class Student:
             if kind in {"PREPARE", "VOTE_REQUEST", "ACCEPT"}:
                 self.send(sender, "SYNC_REQUEST", start=self.slot)
             return
+        
+        # receiving PREPARE: if incoming ballot is higher, the node updates its promise and includes any prev. accepted value in its reply
         if kind == "PREPARE" and ballot > self.promised:
             self.promised = ballot
             self.save()
@@ -253,6 +263,8 @@ class Student:
                 self.schedule_recovery()
             self.send(sender, "PROMISE", slot=index, ballot=ballot,
                       accepted=self.accepted)
+
+        # receiving ACCEPT
         elif kind == "ACCEPT" and ballot >= self.promised:
             op = message["op"]
             if not self.valid(op):
@@ -267,21 +279,25 @@ class Student:
         elif kind in ("PROMISE", "VOTE_REPLY", "ACCEPTED"):
             self.receive_reply(message)
 
+    # filters incoming replies and stores matching ones
     def receive_reply(self, message):
         attempt = self.attempt
         if attempt is None or not self.attempt_is_active(attempt):
             return
+        # checks to not count votes or acceptances from an old attempt
         if message["slot"] != attempt.slot or message["ballot"] != attempt.ballot:
             return
         if message["type"] != attempt.expected_reply:
             return
         if message["type"] != "PROMISE" and message["op"] != attempt.op:
             return
+        # stores incoming replies in a dictionary: node id: message
         attempt.replies[message["from"]] = message
 
     def attempt_is_active(self, attempt):
         return self.slot == attempt.slot and not self.paused and self.epoch == attempt.epoch
 
+    # checks whether quorum has been reached or a timeout occurred
     async def wait_for_replies(self, attempt, quorum, timeout):
         deadline = monotonic() + timeout
         replies = attempt.replies
@@ -293,6 +309,7 @@ class Student:
                     return "yes"
                 if no >= quorum:
                     return "no"
+            # cheks whether PREPARE or ACCEPT quorum has been reached
             elif len(replies) >= quorum and self.id in replies:
                 return "quorum"
             if monotonic() >= deadline:
@@ -300,6 +317,7 @@ class Student:
             await asyncio.sleep(0.05)
         return "interrupted"
 
+    # clears previous replies, sets expected reply type, broadcasts request
     def start_phase(self, attempt, request, reply, op=None):
         attempt.expected_reply = reply
         attempt.op = op
@@ -309,52 +327,63 @@ class Student:
             fields["op"] = op
         self.broadcast(request, **fields)
 
+    # what the proposer does
     async def run_attempt(self, index, ballot, requested):
         attempt = Attempt(index, ballot, self.epoch)
         self.attempt = attempt
         self.start_phase(attempt, "PREPARE", "PROMISE")
+        # wait for 2 promise replies
         result = await self.wait_for_replies(attempt, PREPARE_QUORUM, self.round_trip)
-        if result != "quorum":
+        if result != "quorum": # if prepare fails, retry
             return "retry"
+
+        # highest accepted ballot selection
         highest_accepted = None
         for promise in attempt.replies.values():
             entry = promise["accepted"]
+            # if any promise contains an accepted operation, choose operation with highest accepted ballot
             if entry and (highest_accepted is None or entry["ballot"] > highest_accepted["ballot"]):
                 highest_accepted = entry
+
         if highest_accepted:
             op = highest_accepted["op"]
         elif requested is None:
             return "nothing to recover"
         else:
             op = requested
-            self.start_phase(attempt, "VOTE_REQUEST", "VOTE_REPLY", op)
-            result = await self.wait_for_replies(attempt, VOTE_QUORUM, VOTE_TIMEOUT)
+            self.start_phase(attempt, "VOTE_REQUEST", "VOTE_REPLY", op) # broadcast vote request
+            result = await self.wait_for_replies(attempt, VOTE_QUORUM, VOTE_TIMEOUT) # wait for 3 yes votes
+            # if 3 no votes or timeout, abort
             if result == "no":
                 return "vote rejected"
             if result == "timeout":
                 return "vote timed out"
             if result == "interrupted":
                 return "retry"
-        self.start_phase(attempt, "ACCEPT", "ACCEPTED", op)
-        result = await self.wait_for_replies(attempt, ACCEPT_QUORUM, self.round_trip)
-        if result != "quorum":
+        self.start_phase(attempt, "ACCEPT", "ACCEPTED", op) # broadcast accept
+        result = await self.wait_for_replies(attempt, ACCEPT_QUORUM, self.round_trip) # wait for 4 accepted replies
+        if result != "quorum": # if accept quorum fails, retry
             return "retry"
-        self.broadcast("DECIDE", slot=index, ballot=ballot, op=op)
+        self.broadcast("DECIDE", slot=index, ballot=ballot, op=op) # broadcast decide
         return "decided"
 
+    # schedules the async task
     def begin(self, requested):
         self.proposal = asyncio.create_task(self.run_proposal(self.slot, requested))
 
     async def run_proposal(self, index, requested):
         result = "slot filled"
         try:
-            while self.slot == index:
+            while self.slot == index: # if another operation wins and the node learns the decision, self.slot increases so the loop stops
                 if self.paused:
                     await asyncio.sleep(0.1)
                     continue
+
+                # generates a unique ballot number higher than any ballot observed for current slot
                 seen = max(self.promised, self.highest_seen.get(index, 0))
                 round_number = seen // len(NODES) + 1
                 ballot = round_number * len(NODES) + self.id
+
                 result = await self.run_attempt(index, ballot, requested)
                 self.attempt = None
                 if result != "retry":
@@ -382,11 +411,11 @@ class Student:
             return {"ok": True, "message": f"student {self.id} stopping"}
         if command == "pause":
             if not self.paused:
-                self.paused = True
-                self.epoch += 1
+                self.paused = True # marks the node as offline for the protocol
+                self.epoch += 1 # invalidates attempts from before the pause
                 for task in self.outgoing:
-                    task.cancel()
-            return {"ok": True, "message": f"student {self.id} paused"}
+                    task.cancel() # cancels pending outgoing msgs
+            return {"ok": True, "message": f"student {self.id} paused"} # confirms pause command
         if command == "resume":
             if self.paused:
                 self.paused = False
@@ -396,16 +425,22 @@ class Student:
             return {"ok": True, "message": f"student {self.id} online"}
         return {"ok": False, "message": "unknown command"}
 
+    # checks 5 conditions before starting Paxos
     def propose_song(self, song, action):
+        # is the node paused?
         if self.paused:
             return {"ok": False, "message": f"student {self.id} is paused"}
+        # is song valid 5 digit integer?
         if type(song) is not int or not 10000 <= song <= 99999 or action not in ("ADD", "DELETE"):
             return {"ok": False, "message": "expected ADD or DELETE and a five-digit song"}
+        # does student's preference match the action? like=add, dislike=delete
         if preference(self.id, song) != action:
             return {"ok": False, "message": f"student {self.id} cannot propose {action} {song} by preference"}
         op = [action, song]
+        # is operation valid for the playlist?
         if not self.valid(op):
             return {"ok": False, "message": f"{action} {song} is invalid for student {self.id}'s playlist"}
+        # is another local proposal in progress?
         if self.proposal is not None:
             return {"ok": False, "message": f"student {self.id} already has a proposal in progress"}
         self.begin(op)
@@ -415,9 +450,9 @@ class Student:
         epoch = self.epoch
         try:
             async with asyncio.timeout(2):
-                raw = await reader.readline()
-            message = json.loads(raw)
-            if message.pop("token", None) != self.config["token"]:
+                raw = await reader.readline() # reads one complete msg
+            message = json.loads(raw) # turn back into Python dict
+            if message.pop("token", None) != self.config["token"]: # check that msgs belong to current cluster config
                 return
             if message["type"] == "CONTROL":
                 self.record("RECV", "control", message)
@@ -434,6 +469,8 @@ class Student:
         finally:
             writer.close()
 
+    # runs continuously in the background and periodically request synchronization
+    # periodically checks wehtehr node has an accepted operation that hasn't been decided yet
     async def maintenance(self) -> None:
         next_sync = monotonic() + random.uniform(0.1, 1)
         sync_interval = max(0.5, self.delay_max)
@@ -445,7 +482,7 @@ class Student:
                     next_sync = now + random.uniform(sync_interval, 1.3 * sync_interval)
                 if self.accepted and self.proposal is None and now >= self.recover_at:
                     self.schedule_recovery()
-                    self.begin(None)
+                    self.begin(None) # node starts a proposal without requesting a new song
             await asyncio.sleep(0.1)
 
     async def run(self) -> None:
